@@ -1,0 +1,237 @@
+---
+title: "assignment2"
+output: html_document
+---
+
+# Setup environment and load data
+```{r}
+library(dplyr)
+library(caTools)
+library(tm)
+library(e1071)
+library(caret)
+library(glmnet)
+
+train_dataset <- read.csv('data/train.csv')
+validation_dataset <- read.csv('data/dev.csv')
+test_dataset <- read.csv('data/test_without_labels.csv')
+```
+
+# Preprocessing
+```{r}
+preprocess_corpus <- function(dataset) {
+  corpus <- VCorpus(VectorSource(dataset$text))
+  corpus <- tm_map(corpus, content_transformer(tolower))
+  corpus <- tm_map(corpus, removePunctuation)
+  corpus <- tm_map(corpus, removeWords, c("the", "a", "an", "and", "but", "or"))
+  for (i in seq_along(corpus)) {
+    txt <- content(corpus[[i]])
+    asp <- tolower(dataset$therapy[i])
+    pattern <- paste0("\\b", asp, "\\b")
+    content(corpus[[i]]) <- gsub(pattern, "<<ASPECT>>", txt)
+  }
+  corpus <- tm_map(corpus, stemDocument)
+  return(corpus)
+}
+
+train_corpus <- preprocess_corpus(train_dataset)
+validation_corpus <- preprocess_corpus(validation_dataset)
+```
+
+# Vectorize
+```{r}
+# ngrams
+NLP_tokenizer <- function(x) {
+  unlist(lapply(ngrams(words(x), 1:3), paste, collapse = "_"), use.names = FALSE)
+}
+training_ngram_corpus <- tm_map(train_corpus, content_transformer(NLP_tokenizer))
+validation_ngram_corpus <- tm_map(validation_corpus, content_transformer(NLP_tokenizer))
+training_ngram_corpus[[2]]$content
+
+# tf dtm
+training_dct_matrix <- DocumentTermMatrix(training_ngram_corpus, control = list(weighting = weightTf))
+training_dct_matrix_sparse <- removeSparseTerms(training_dct_matrix, 0.995)
+validation_dct_matrix_sparse <- DocumentTermMatrix(validation_ngram_corpus, control = list(dictionary = colnames(training_dct_matrix_sparse), weighting = weightTf))
+
+# apply idf
+training_tf <- as.matrix(training_dct_matrix_sparse)
+validation_tf <- as.matrix(validation_dct_matrix_sparse)
+idf <- log(nrow(training_tf) / colSums(training_tf > 0))
+training_tfidf <- sweep(training_tf, 2, idf, "*")
+validation_tfidf <- sweep(validation_tf, 2, idf, "*")
+```
+
+# Convert to dataframes
+```{r}
+training_term_matrix_df <- as.data.frame(training_tfidf)
+validation_term_matrix_df <- as.data.frame(validation_tfidf)
+colnames(training_term_matrix_df) <- make.names(colnames(training_term_matrix_df))
+colnames(validation_term_matrix_df) <- make.names(colnames(validation_term_matrix_df))
+training_term_matrix_df$label <- as.factor(train_dataset$label)
+validation_term_matrix_df$label <- as.factor(validation_dataset$label)
+
+table(training_term_matrix_df$label)
+```
+
+# train linear SVM, tune hyperparameters (cost)
+```{r}
+set.seed(42)
+training_x = training_term_matrix_df[, setdiff(names(training_term_matrix_df), "label")]
+training_y = training_term_matrix_df$label
+class_counts <- table(training_term_matrix_df$label)
+class_weights <- sum(class_counts) / (length(class_counts) * class_counts)
+# class_weights
+linear_svm_tuning <- tune(
+  svm,
+  train.x = training_x,
+  train.y = training_y,
+  kernel = "linear",
+  ranges = list(cost = c(0.001, 0.01, 0.1, 1, 10, 100)),
+  class.weights = class_weights,
+  scale = FALSE,
+  tunecontrol = tune.control(cross = 5)
+)
+print(1 - linear_svm_tuning$best.performance)
+linear_svm_tuning$best.parameters
+```
+
+# train radial SVM, tune hyperparameters (cost and gamma)
+```{r}
+set.seed(42)
+radial_svm_tuning <- tune(
+  svm,
+  train.x = training_x,
+  train.y = training_y,
+  kernel = "radial",
+  ranges = list(cost = c(0.001, 0.01, 0.1, 1, 10, 100), gamma = c(0.0001, 0.001, 0.01, 0.1, 1)),
+  class.weights = class_weights,
+  scale = FALSE,
+  tunecontrol = tune.control(cross = 5)
+)
+print(1 - radial_svm_tuning$best.performance)
+radial_svm_tuning$best.parameters
+```
+
+# Evaluate best SVM model
+```{r}
+# get best svm model
+if (linear_svm_tuning$best.performance <= radial_svm_tuning$best.performance) {
+  best_svm_model <- linear_svm_tuning$best.model
+  print("Best svm model: linear")
+  print(linear_svm_tuning$best.parameters)
+} else {
+  best_svm_model <- radial_svm_tuning$best.model
+  print("Best svm model: radial")
+  print(radial_svm_tuning$best.parameters)
+}
+
+# eval best svm
+predictions <- predict(best_svm_model, newdata=validation_term_matrix_df[, setdiff(names(validation_term_matrix_df), "label")])
+length(predictions)
+length(validation_term_matrix_df$label)
+cm <- confusionMatrix(predictions, validation_term_matrix_df$label)
+print(cm)
+precision <- cm$byClass[, "Precision"]
+recall <- cm$byClass[, "Recall"]
+f1 <- 2 * (precision * recall) / (precision + recall)
+cat("\nF1 scores:\n")
+print(f1)
+macro_f1 <- mean(f1, na.rm = TRUE)
+cat("\nMacro-F1:", macro_f1, "\n")
+```
+
+# train logistic regression model, tune hyperparameters (alpha: manually, lambda: automatically)
+```{r}
+set.seed(42)
+sample_weights <- as.numeric(class_weights[as.character(training_y)])
+sample_weights <- sample_weights / mean(sample_weights)
+lr_train_x <- data.matrix(training_term_matrix_df[, setdiff(names(training_term_matrix_df), "label")])
+alpha_values <- c(0, 0.2, 0.4, 0.6, 0.8, 1)
+foldid = sample(rep(1:5, length.out = nrow(lr_train_x)))
+cv_fits <- lapply(alpha_values, function(a) {
+  cv.glmnet(
+    x = lr_train_x,
+    y = training_y,
+    family = "multinomial",
+    alpha = a,
+    weights = sample_weights,
+    foldid = foldid,
+    type.measure = "class",
+    standardize = FALSE
+  )
+})
+cv_errors <- sapply(cv_fits, function(m) min(m$cvm))
+best_index <- which.min(cv_errors)
+best_alpha <- alpha_values[best_index]
+best_lambda <- cv_fits[[best_index]]$lambda.min
+best_lr_model <- cv_fits[[best_index]]
+best_alpha
+best_lambda
+```
+
+# Evaluate best logistic regression model
+```{r}
+feature_names <- setdiff(names(training_term_matrix_df), "label")
+validation_x <- data.matrix(validation_term_matrix_df[, feature_names, drop = FALSE])
+validation_y <- factor(validation_term_matrix_df$label, levels = levels(factor(training_y)))
+predictions <- predict(best_lr_model, newx = validation_x, s = "lambda.min", type = "class")
+predictions <- factor(as.vector(predictions), levels = levels(validation_y))
+length(predictions)
+length(validation_y)
+cm <- confusionMatrix(predictions, validation_y)
+print(cm)
+precision <- cm$byClass[, "Precision"]
+recall <- cm$byClass[, "Recall"]
+f1 <- 2 * (precision * recall) / (precision + recall)
+cat("\nF1 scores:\n")
+print(f1)
+macro_f1 <- mean(f1, na.rm = TRUE)
+cat("\nMacro-F1:", macro_f1, "\n")
+```
+
+# run best model on test set
+```{r}
+# prepare test set
+test_corpus <- preprocess_corpus(test_dataset)
+test_ngram_corpus <- tm_map(test_corpus, content_transformer(NLP_tokenizer))
+test_dct_matrix_sparse <- DocumentTermMatrix(test_ngram_corpus, control = list(dictionary = colnames(training_dct_matrix_sparse), weighting = weightTf))
+test_tf <- as.matrix(test_dct_matrix_sparse)
+test_tfidf <- sweep(test_tf, 2, idf, "*")
+test_term_matrix_df <- as.data.frame(test_tfidf)
+colnames(test_term_matrix_df) <- make.names(colnames(test_term_matrix_df))
+test_x <- data.matrix(test_term_matrix_df)
+
+# run best model (lr)
+test_predictions <- predict(best_lr_model, newx = test_x, s = best_lambda, type = "class")
+table(test_predictions)
+test_results <- test_dataset
+test_results$predicted_sentiment <- as.vector(test_predictions)
+```
+
+# Compare the distributions of sentiment across the 3 most commonly mentioned therapies in the test set.
+```{r}
+therapy_counts <- sort(table(test_results$therapy), decreasing = TRUE)
+top_3_therapies <- names(therapy_counts)[1:3]
+top_3_therapies
+sentiment_counts <- table(
+  test_results$therapy[test_results$therapy %in% top_3_therapies],
+  test_results$predicted_sentiment[test_results$therapy %in% top_3_therapies]
+)
+sentiment_counts
+sentiment_proportions <- prop.table(sentiment_counts, margin = 1)
+round(sentiment_proportions, 3)
+
+# plot
+barplot(
+  t(sentiment_proportions),
+  beside = FALSE,
+  col = c("firebrick", "grey70", "steelblue"),
+  ylim = c(0, 1),
+  ylab = "Proportion",
+  xlab = "Therapy"
+)
+```
+
+
+
+
